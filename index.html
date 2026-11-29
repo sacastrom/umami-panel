@@ -1584,17 +1584,33 @@ function hasDiff(p) { return p.precio_ml_real > 0 && Math.abs(p.precio_ml_calc -
 let recibisRealCache = {}; // `${mla}:${precio}` → sale_fee_amount
 let renderGen = 0;
 
-async function fetchRecibisReal(p) {
-  const precio = p.precio_ml_real > 0 ? p.precio_ml_real : p.precio_ml_calc;
-  if (!p.category_id || !p.listing_type_id || !precio) return null;
+async function fetchComisionReal(p, precio) {
   const params = new URLSearchParams({ price: String(precio), category_id: p.category_id, listing_type_id: p.listing_type_id, currency_id: 'ARS' });
   if (p.logistic_type) params.set('logistic_type', p.logistic_type);
   if (p.shipping_mode) params.set('shipping_mode', p.shipping_mode);
   if (p.billable_weight) params.set('billable_weight', String(p.billable_weight));
+  const data = await mlFetch(`/sites/MLA/listing_prices?${params.toString()}`);
+  const entry = Array.isArray(data) ? data[0] : data;
+  return entry && typeof entry.sale_fee_amount === 'number' ? entry.sale_fee_amount : null;
+}
+
+async function fetchEnvioReal(p, precio) {
+  if (!p.free_shipping || !mlUserId) return 0;
+  const params = new URLSearchParams({ item_id: p.mla, item_price: String(precio), free_shipping: 'true' });
+  if (p.shipping_mode) params.set('mode', p.shipping_mode);
+  if (p.logistic_type) params.set('logistic_type', p.logistic_type);
+  const data = await mlFetch(`/users/${mlUserId}/shipping_options/free?${params.toString()}`);
+  const cost = data && data.coverage && data.coverage.all_country ? data.coverage.all_country.list_cost : null;
+  return typeof cost === 'number' ? cost : 0;
+}
+
+async function fetchRecibisReal(p) {
+  const precio = p.precio_ml_real > 0 ? p.precio_ml_real : p.precio_ml_calc;
+  if (!p.category_id || !p.listing_type_id || !precio) return null;
   try {
-    const data = await mlFetch(`/sites/MLA/listing_prices?${params.toString()}`);
-    const entry = Array.isArray(data) ? data[0] : data;
-    if (entry && typeof entry.sale_fee_amount === 'number') return precio - entry.sale_fee_amount;
+    const [comision, envio] = await Promise.all([fetchComisionReal(p, precio), fetchEnvioReal(p, precio)]);
+    if (comision === null) return null;
+    return precio - comision - envio;
   } catch(e) { console.error('recibis ML error', p.mla, e); }
   return null;
 }
@@ -1741,6 +1757,7 @@ async function fetchMLData(rows) {
             category_id: it.body.category_id || '', listing_type_id: it.body.listing_type_id || '',
             logistic_type: sh.logistic_type || '', shipping_mode: sh.mode || '',
             billable_weight: dims && dims.length ? parseInt(dims[dims.length - 1], 10) || 0 : 0,
+            free_shipping: !!sh.free_shipping,
           };
         }
       });
@@ -1775,6 +1792,7 @@ function buildProducts(rows, mlMap) {
       precio_ml_calc, precio_ml_real, gan_pesos, gan_pct, recibis, recibisReal: false,
       category_id: ml.category_id || '', listing_type_id: ml.listing_type_id || '',
       logistic_type: ml.logistic_type || '', shipping_mode: ml.shipping_mode || '', billable_weight: ml.billable_weight || 0,
+      free_shipping: !!ml.free_shipping,
       mayoristas: calcMayoristas(precio_ml_calc),
       gondola: row.gondola || '',
       precio_tn_sheet: row.precio_tn_sheet || 0,
