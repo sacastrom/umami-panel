@@ -1738,11 +1738,14 @@ async function mlPost(path, body) {
 
 async function fetchMLData(rows) {
   const mlMap = {};
-  for (let i = 0; i < rows.length; i += 20) {
-    const batch = rows.slice(i, i + 20).map(r => r.mla).join(',');
+  const batches = [];
+  for (let i = 0; i < rows.length; i += 20) batches.push(rows.slice(i, i + 20).map(r => r.mla).join(','));
+
+  let done = 0;
+  async function runBatch(batch) {
     let items = null;
-    for (let attempt = 0; attempt < 4 && !Array.isArray(items); attempt++) {
-      if (attempt > 0) await new Promise(r => setTimeout(r, 500 * attempt));
+    for (let attempt = 0; attempt < 6 && !Array.isArray(items); attempt++) {
+      if (attempt > 0) await new Promise(r => setTimeout(r, 600 * attempt));
       try { items = await mlFetch(`/items?ids=${batch}&attributes=id,price,available_quantity,status,thumbnail,category_id,listing_type_id,shipping`); }
       catch(e) { console.error('batch error', e); }
     }
@@ -1764,9 +1767,23 @@ async function fetchMLData(rows) {
     } else {
       console.error('batch failed after retries, dropping', batch);
     }
-    const pct = 50 + ((i + 20) / rows.length) * 45;
-    showLoading(`Consultando ML... ${Math.min(i + 20, rows.length)}/${rows.length}`, Math.min(pct, 95));
+    done++;
+    const pct = 50 + (done / batches.length) * 45;
+    showLoading(`Consultando ML... ${Math.min(done * 20, rows.length)}/${rows.length}`, Math.min(pct, 95));
   }
+
+  // Concurrencia limitada: varios lotes en vuelo a la vez (antes era 1 a la vez,
+  // ~190 pedidos secuenciales tardaban varios minutos). 5 workers respeta mejor
+  // el rate-limit de ML que mandar todo junto, pero es ~5x más rápido que serial.
+  const CONCURRENCY = 5;
+  let next = 0;
+  async function worker() {
+    while (next < batches.length) {
+      const idx = next++;
+      await runBatch(batches[idx]);
+    }
+  }
+  await Promise.all(Array.from({ length: CONCURRENCY }, worker));
   return mlMap;
 }
 
@@ -1877,13 +1894,19 @@ async function handleTnCallback(code) {
   }
 }
 
-async function tnFetch(path) {
+// TN limita a ~2 req/s (bucket de 40) — ante 429 esperamos y reintentamos en vez
+// de dejar que el caller lo trate como "no array" (mismo criterio que tn-update-image.js).
+async function tnFetch(path, attempt = 0) {
   const r = await fetch(`/api/tn?path=${encodeURIComponent(path)}`, {
     headers: {
       'Authorization': 'Bearer ' + tnToken,
       'X-Store-Id': tnStoreId
     }
   });
+  if (r.status === 429 && attempt < 5) {
+    await new Promise(res => setTimeout(res, 800 * (attempt + 1)));
+    return tnFetch(path, attempt + 1);
+  }
   return r.json();
 }
 async function tnPut(path, body) {
@@ -1906,7 +1929,11 @@ async function fetchTNData() {
   let page = 1;
   while (true) {
     const items = await tnFetch(`/products?per_page=200&page=${page}&fields=id,name,variants`);
-    if (!Array.isArray(items) || !items.length) break;
+    if (!Array.isArray(items)) {
+      console.error('TN página', page, 'falló después de reintentos — corte la paginación acá, datos de TN incompletos', items);
+      break;
+    }
+    if (!items.length) break;
     items.forEach(prod => {
       const v = prod.variants && prod.variants[0];
       if (!v) return;
