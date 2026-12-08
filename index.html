@@ -1917,6 +1917,13 @@ async function tnFetch(path, attempt = 0) {
     await new Promise(res => setTimeout(res, 800 * (attempt + 1)));
     return tnFetch(path, attempt + 1);
   }
+  if (r.status === 401 && tnToken) {
+    // Token de TN vencido/inválido: sin esto queda tnBySku vacío para siempre y todo
+    // el catálogo aparece como "falta TN" sin ninguna pista de que el problema es la conexión.
+    console.error('TN token inválido (401) — desconectando TN, hace falta reconectar');
+    logoutTN();
+    showToast('⚠️ Tiendanube: la conexión venció — reconectá desde el botón TN del header', 'error');
+  }
   return r.json();
 }
 async function tnPut(path, body) {
