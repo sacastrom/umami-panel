@@ -1736,36 +1736,48 @@ async function mlPost(path, body) {
   return { status: r.status, data };
 }
 
+const ML_ITEM_ATTRS = 'id,price,available_quantity,status,thumbnail,category_id,listing_type_id,shipping';
+
+function mlStoreItem(mlMap, item) {
+  const sh = item.shipping || {};
+  const dims = typeof sh.dimensions === 'string' ? sh.dimensions.split(',') : null;
+  mlMap[item.id] = {
+    precio_ml_real: item.price || 0, stock: item.available_quantity || 0,
+    status: item.status === 'active' ? 'active' : 'paused', thumbnail: item.thumbnail || '',
+    category_id: item.category_id || '', listing_type_id: item.listing_type_id || '',
+    logistic_type: sh.logistic_type || '', shipping_mode: sh.mode || '',
+    billable_weight: dims && dims.length ? parseInt(dims[dims.length - 1], 10) || 0 : 0,
+    free_shipping: !!sh.free_shipping,
+  };
+}
+
 async function fetchMLData(rows) {
   const mlMap = {};
   const batches = [];
-  for (let i = 0; i < rows.length; i += 20) batches.push(rows.slice(i, i + 20).map(r => r.mla).join(','));
+  for (let i = 0; i < rows.length; i += 20) batches.push(rows.slice(i, i + 20).map(r => r.mla));
 
   let done = 0;
-  async function runBatch(batch) {
+  async function runBatch(mlas) {
     let items = null;
     for (let attempt = 0; attempt < 6 && !Array.isArray(items); attempt++) {
       if (attempt > 0) await new Promise(r => setTimeout(r, 600 * attempt));
-      try { items = await mlFetch(`/items?ids=${batch}&attributes=id,price,available_quantity,status,thumbnail,category_id,listing_type_id,shipping`); }
+      try { items = await mlFetch(`/items?ids=${mlas.join(',')}&attributes=${ML_ITEM_ATTRS}`); }
       catch(e) { console.error('batch error', e); }
     }
     if (Array.isArray(items)) {
-      items.forEach(it => {
-        if (it.code === 200) {
-          const sh = it.body.shipping || {};
-          const dims = typeof sh.dimensions === 'string' ? sh.dimensions.split(',') : null;
-          mlMap[it.body.id] = {
-            precio_ml_real: it.body.price || 0, stock: it.body.available_quantity || 0,
-            status: it.body.status === 'active' ? 'active' : 'paused', thumbnail: it.body.thumbnail || '',
-            category_id: it.body.category_id || '', listing_type_id: it.body.listing_type_id || '',
-            logistic_type: sh.logistic_type || '', shipping_mode: sh.mode || '',
-            billable_weight: dims && dims.length ? parseInt(dims[dims.length - 1], 10) || 0 : 0,
-            free_shipping: !!sh.free_shipping,
-          };
-        }
-      });
+      items.forEach(it => { if (it.code === 200) mlStoreItem(mlMap, it.body); });
     } else {
-      console.error('batch failed after retries, dropping', batch);
+      // El multiget a veces tira 403 "ResourceDeprecated" de forma intermitente bajo
+      // carga (confirmado: el mismo pedido pasa de 200 a 403 en segundos — no es un
+      // deprecation real, es inestable). En vez de perder estos 20 productos (se
+      // mostrarían como Pausada/0 stock aunque estén activos), los pedimos uno por uno.
+      console.error('batch failed after retries, usando fallback item por item', mlas.join(','));
+      for (const mla of mlas) {
+        try {
+          const it = await mlFetch(`/items/${mla}?attributes=${ML_ITEM_ATTRS}`);
+          if (it && it.id) mlStoreItem(mlMap, it);
+        } catch(e) { console.error('fallback item error', mla, e); }
+      }
     }
     done++;
     const pct = 50 + (done / batches.length) * 45;
@@ -1773,9 +1785,9 @@ async function fetchMLData(rows) {
   }
 
   // Concurrencia limitada: varios lotes en vuelo a la vez (antes era 1 a la vez,
-  // ~190 pedidos secuenciales tardaban varios minutos). 5 workers respeta mejor
-  // el rate-limit de ML que mandar todo junto, pero es ~5x más rápido que serial.
-  const CONCURRENCY = 5;
+  // ~190 pedidos secuenciales tardaban varios minutos). 3 workers es más conservador
+  // que 5 — mandar todo en paralelo parece disparar más seguido el 403 de arriba.
+  const CONCURRENCY = 3;
   let next = 0;
   async function worker() {
     while (next < batches.length) {
