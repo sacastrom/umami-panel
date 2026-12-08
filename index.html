@@ -1836,6 +1836,16 @@ let selectedGondolas = new Set();
 let ssSelectedGondolas = new Set();
 let sheetsByMla = {};
 let tnBySku = {}; // SKU → { product_id, variant_id, precio_tn, stock_tn }
+let tnDataPromise = null; // evita que initApp y pubInit disparen fetchTNData por separado
+
+// Comparte un único fetch de TN entre initApp (tab Publicaciones) y pubInit (tab Publicar).
+// Sin esto, si el usuario entra a Publicar antes de que initApp termine de cargar TN,
+// tnBySku todavía está vacío y TODO aparece como "falta TN" aunque ya esté publicado.
+function ensureTNData() {
+  if (!tnToken || !tnStoreId) return Promise.resolve({});
+  if (!tnDataPromise) tnDataPromise = fetchTNData().then(map => { tnBySku = map; return map; });
+  return tnDataPromise;
+}
 
 // ── TN AUTH ─────────────────────────────────────────
 function loginTN() {
@@ -1845,7 +1855,7 @@ function loginTN() {
 function logoutTN() {
   localStorage.removeItem('tn_token');
   localStorage.removeItem('tn_store_id');
-  tnToken = null; tnStoreId = null; tnBySku = {};
+  tnToken = null; tnStoreId = null; tnBySku = {}; tnDataPromise = null;
   updateTnStatus();
   showToast('TN desconectada', 'info');
 }
@@ -1975,7 +1985,7 @@ async function initApp() {
     const mlMap = await fetchMLData(rows);
     if (tnToken && tnStoreId) {
       showLoading('Consultando Tienda Nube...', 88);
-      tnBySku = await fetchTNData();
+      tnBySku = await ensureTNData();
     }
     products = buildProducts(rows, mlMap);
     calcTNHuerfanos();
@@ -2001,6 +2011,7 @@ async function reloadApp() {
     if (tnToken && tnStoreId) {
       showLoading('Consultando Tienda Nube...', 88);
       tnBySku = await fetchTNData();
+      tnDataPromise = Promise.resolve(tnBySku); // refresca el cache compartido con pubInit
     }
     products = buildProducts(rows, mlMap);
     calcTNHuerfanos();
@@ -4466,6 +4477,10 @@ async function pubInit() {
   pubLoaded = true;
   pubSetLoading(true);
   pubTnConnected = !!(tnToken && tnStoreId);
+  // Si el usuario entra a esta tab antes de que initApp termine de traer TN,
+  // tnBySku puede estar vacío todavía — esperamos el mismo fetch en vez de
+  // clasificar con datos a medio cargar (ver ensureTNData).
+  if (pubTnConnected) tnBySku = await ensureTNData();
   const tasks = [pubLoadItems(), pubLoadDrive()];
   if (pubTnConnected) tasks.push(pubLoadTnCategories());
   await Promise.all(tasks);
@@ -4476,6 +4491,7 @@ async function pubReload() {
   pubLoaded = false; pubItems = [];
   pubDriveLoaded = false; pubDriveMap = {};
   pubTnCategories = [];
+  tnDataPromise = null; // forzar re-chequeo de TN, no reusar el cache de la carga inicial
   document.getElementById('pubSearchInput').value = '';
   pubSearchText = ''; pubSelectedGondola = '';
   document.getElementById('pubGondolaFilter').value = '';
