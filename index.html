@@ -1736,7 +1736,7 @@ async function mlPost(path, body) {
   return { status: r.status, data };
 }
 
-const ML_ITEM_ATTRS = 'id,price,available_quantity,status,thumbnail,category_id,listing_type_id,shipping';
+const ML_ITEM_ATTRS = 'id,price,available_quantity,status,thumbnail,category_id,listing_type_id,shipping,last_updated,sub_status';
 
 function mlStoreItem(mlMap, item) {
   const sh = item.shipping || {};
@@ -1748,6 +1748,7 @@ function mlStoreItem(mlMap, item) {
     logistic_type: sh.logistic_type || '', shipping_mode: sh.mode || '',
     billable_weight: dims && dims.length ? parseInt(dims[dims.length - 1], 10) || 0 : 0,
     free_shipping: !!sh.free_shipping,
+    last_updated: item.last_updated || null, sub_status: item.sub_status || [],
   };
 }
 
@@ -1759,8 +1760,11 @@ async function fetchMLData(rows) {
   let done = 0;
   async function runBatch(mlas) {
     let items = null;
-    for (let attempt = 0; attempt < 6 && !Array.isArray(items); attempt++) {
-      if (attempt > 0) await new Promise(r => setTimeout(r, 600 * attempt));
+    // Solo 2 intentos rápidos: si el multiget ya falló una vez, reintentar varias veces
+    // con backoff largo rara vez lo resuelve (confirmado: el mismo pedido repetido sigue
+    // fallando varios segundos después) — mejor caer rápido al fallback item por item.
+    for (let attempt = 0; attempt < 2 && !Array.isArray(items); attempt++) {
+      if (attempt > 0) await new Promise(r => setTimeout(r, 500));
       try { items = await mlFetch(`/items?ids=${mlas.join(',')}&attributes=${ML_ITEM_ATTRS}`); }
       catch(e) { console.error('batch error', e); }
     }
@@ -1770,14 +1774,15 @@ async function fetchMLData(rows) {
       // El multiget a veces tira 403 "ResourceDeprecated" de forma intermitente bajo
       // carga (confirmado: el mismo pedido pasa de 200 a 403 en segundos — no es un
       // deprecation real, es inestable). En vez de perder estos 20 productos (se
-      // mostrarían como Pausada/0 stock aunque estén activos), los pedimos uno por uno.
+      // mostrarían como Pausada/0 stock aunque estén activos), los pedimos uno por uno,
+      // todos en paralelo (el endpoint individual responde consistente).
       console.error('batch failed after retries, usando fallback item por item', mlas.join(','));
-      for (const mla of mlas) {
+      await Promise.all(mlas.map(async mla => {
         try {
           const it = await mlFetch(`/items/${mla}?attributes=${ML_ITEM_ATTRS}`);
           if (it && it.id) mlStoreItem(mlMap, it);
         } catch(e) { console.error('fallback item error', mla, e); }
-      }
+      }));
     }
     done++;
     const pct = 50 + (done / batches.length) * 45;
@@ -1785,9 +1790,11 @@ async function fetchMLData(rows) {
   }
 
   // Concurrencia limitada: varios lotes en vuelo a la vez (antes era 1 a la vez,
-  // ~190 pedidos secuenciales tardaban varios minutos). 3 workers es más conservador
-  // que 5 — mandar todo en paralelo parece disparar más seguido el 403 de arriba.
-  const CONCURRENCY = 3;
+  // ~190 pedidos secuenciales tardaban varios minutos). Con reintento corto (2 intentos)
+  // y fallback item por item en paralelo, 5 workers en vivo bajó la carga completa de
+  // ~130s a ~33s sin perder ni un producto (verificado con datos reales) — el costo de
+  // caer rápido al fallback es menor que el de retener concurrencia baja.
+  const CONCURRENCY = 5;
   let next = 0;
   async function worker() {
     while (next < batches.length) {
@@ -1822,6 +1829,7 @@ function buildProducts(rows, mlMap) {
       category_id: ml.category_id || '', listing_type_id: ml.listing_type_id || '',
       logistic_type: ml.logistic_type || '', shipping_mode: ml.shipping_mode || '', billable_weight: ml.billable_weight || 0,
       free_shipping: !!ml.free_shipping,
+      last_updated: ml.last_updated || null, sub_status: ml.sub_status || [],
       mayoristas: calcMayoristas(precio_ml_calc),
       gondola: row.gondola || '',
       precio_tn_sheet: row.precio_tn_sheet || 0,
@@ -3739,7 +3747,7 @@ function setSsSort(mode, btn) {
   renderSsList();
 }
 
-async function loadSinStock() {
+function loadSinStock() {
   document.getElementById('ssLoading').style.display = 'flex';
   document.getElementById('ssList').style.display = 'none';
   document.getElementById('ssEmpty').style.display = 'none';
@@ -3747,53 +3755,20 @@ async function loadSinStock() {
   document.getElementById('ssFooterInfo').textContent = 'Cargando...';
 
   try {
-    // Estrategia: consultar directamente los MLAs del Sheet en lotes de 20
-    // y filtrar los que estén pausados con stock 0
-    const mlas = Object.keys(sheetsByMla);
-    if (!mlas.length) {
-      ssItems = [];
-      ssLoaded = true;
-      renderSsList();
-      return;
-    }
+    // Antes volvía a consultar TODO el catálogo a ML desde cero acá (otros ~190
+    // pedidos en lotes de 20) para encontrar lo mismo que ya está en `products`
+    // desde la carga inicial. Ahora solo filtra lo que ya tenemos — instantáneo.
+    const isOutOfStock = p => p.stock === 0 ||
+      (p.sub_status && (p.sub_status.includes('out_of_stock') || p.sub_status.includes('deleted')));
 
-    const detailMap = {};
-    for (let i = 0; i < mlas.length; i += 20) {
-      const batch = mlas.slice(i, i + 20).join(',');
-      try {
-        const items = await mlFetch(`/items?ids=${batch}&attributes=id,title,price,available_quantity,status,thumbnail,last_updated,sub_status`);
-        items.forEach(it => {
-          if (it.code === 200) {
-            const b = it.body;
-            const isOutOfStock = b.available_quantity === 0 || b.available_quantity === null ||
-              (b.sub_status && (b.sub_status.includes('out_of_stock') || b.sub_status.includes('deleted')));
-            if (b.status === 'paused' && isOutOfStock) {
-              detailMap[b.id] = {
-                mla: b.id,
-                title: b.title,
-                price: b.price,
-                stock: b.available_quantity,
-                thumbnail: b.thumbnail,
-                last_updated: b.last_updated,
-              };
-            }
-          }
-        });
-      } catch(e) { console.error('ss batch', e); }
-    }
-
-    // Cruzar con datos de Sheet — todos tienen Sheet porque consultamos desde el Sheet
-    ssItems = Object.values(detailMap).map(item => {
-      const sheet = sheetsByMla[item.mla];
-      let costo = 0, precio_calc = item.price, gan_pct = null, tipo = '—';
-      const sinSheet = !sheet;
-      if (sheet) {
-        costo = sheet.precio_asia * (1 - (V.descuentos[sheet.descuento] || 0));
-        tipo = sheet.tipo;
-        precio_calc = sheet.precio_sheets > 0 ? sheet.precio_sheets : calcPrecioML(costo, sheet.margen, sheet.tipo);
-        gan_pct = calcGanPct(precio_calc, costo, sheet.tipo);
-      }
-      return { ...item, costo, precio_calc, gan_pct, tipo, sheet, sinSheet, gondola: sheet ? (sheet.gondola || '') : '' };
+    ssItems = products.filter(p => p.mla.startsWith('MLA') && p.status === 'paused' && isOutOfStock(p)).map(p => {
+      const sheet = sheetsByMla[p.mla];
+      return {
+        mla: p.mla, title: p.name, price: p.precio_ml_real, stock: p.stock,
+        thumbnail: p.thumbnail, last_updated: p.last_updated,
+        costo: p.costo, precio_calc: p.precio_ml_calc, gan_pct: p.gan_pct, tipo: p.tipo,
+        sheet, sinSheet: !sheet, gondola: p.gondola || '',
+      };
     });
 
     ssLoaded = true;
